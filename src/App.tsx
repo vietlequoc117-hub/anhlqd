@@ -352,7 +352,7 @@ export default function App() {
   const loadRosterExcelFile = async (
     file: File | Blob,
     fileName: string,
-    sheetIndex = 0
+    sheetIndex?: number
   ) => {
     const base64 = await readBlobAsBase64(file);
     const parsed = await parseExcelClientSide({
@@ -361,7 +361,7 @@ export default function App() {
       targetSheetIndex: sheetIndex,
     });
     setExcelData(parsed);
-    setSelectedSheetIndex(sheetIndex);
+    setSelectedSheetIndex(parsed.currentSheetIndex ?? 0);
     setHeaderRow(parsed.detectedHeaderRow || 6);
     setSbdCol(parsed.detectedSbdCol || "G");
     setScoreCol(parsed.detectedScoreCol || "I");
@@ -371,7 +371,7 @@ export default function App() {
   const loadPhachExcelFile = async (
     file: File | Blob,
     fileName: string,
-    sheetIndex = 0
+    sheetIndex?: number
   ) => {
     const base64 = await readBlobAsBase64(file);
     const parsed = await parseExcelClientSide({
@@ -380,7 +380,7 @@ export default function App() {
       targetSheetIndex: sheetIndex,
     });
     setPhachExcelData(parsed);
-    setPhachSheetIndex(sheetIndex);
+    setPhachSheetIndex(parsed.currentSheetIndex ?? 0);
     setPhachHeaderRow(parsed.detectedHeaderRow || 4);
     setPhachSbdCol(parsed.detectedSbdCol || "B");
     setPhachCodeCol(parsed.detectedPhachCol || "C");
@@ -389,18 +389,18 @@ export default function App() {
 
   /**
    * Handles uploading 1 or 2 Excel files at once.
-   * If 2 files are selected simultaneously, automatically assigns the one with "MÃ PHÁCH" to Hình 2
-   * and the student roster to Hình 1!
+   * If 2 files are selected simultaneously, automatically assigns the one with "MÃ PHÁCH" to File 2
+   * and the student roster to File 1!
    */
   const handleSmartExcelFilesUpload = async (
     fileList: FileList | File[],
     targetSlot: "SLOT_1_ROSTER" | "SLOT_2_PHACH"
   ) => {
-    const files = Array.from(fileList).filter(
-      (f) => f.name.endsWith(".xlsx") || f.name.endsWith(".xls")
+    const files = Array.from(fileList).filter((f) =>
+      /\.(xlsx|xls)$/i.test(f.name)
     );
     if (files.length === 0) {
-      setExcelError("Vui lòng chọn file Excel có định dạng .xlsx.");
+      setExcelError("Vui lòng chọn file Excel có định dạng .xlsx hoặc .xls.");
       return;
     }
 
@@ -409,24 +409,23 @@ export default function App() {
 
     try {
       if (files.length >= 2) {
-        // User selected both Excel files at once! Automatically classify Hình 1 vs Hình 2
+        // User selected both Excel files at once! Automatically classify File 1 vs File 2
         for (const f of files) {
           const base64 = await readBlobAsBase64(f);
           const parsed = await parseExcelClientSide({
             fileBase64: base64,
             fileName: f.name,
-            targetSheetIndex: 0,
           });
           const role = detectExcelFileRole(parsed);
           if (role === "PHACH_MAP") {
             setPhachExcelData(parsed);
-            setPhachSheetIndex(0);
+            setPhachSheetIndex(parsed.currentSheetIndex ?? 0);
             setPhachHeaderRow(parsed.detectedHeaderRow || 4);
             setPhachSbdCol(parsed.detectedSbdCol || "B");
             setPhachCodeCol(parsed.detectedPhachCol || "C");
           } else {
             setExcelData(parsed);
-            setSelectedSheetIndex(0);
+            setSelectedSheetIndex(parsed.currentSheetIndex ?? 0);
             setHeaderRow(parsed.detectedHeaderRow || 6);
             setSbdCol(parsed.detectedSbdCol || "G");
             setScoreCol(parsed.detectedScoreCol || "I");
@@ -436,15 +435,15 @@ export default function App() {
       } else {
         const singleFile = files[0];
         if (targetSlot === "SLOT_2_PHACH") {
-          await loadPhachExcelFile(singleFile, singleFile.name, 0);
+          await loadPhachExcelFile(singleFile, singleFile.name);
         } else {
-          await loadRosterExcelFile(singleFile, singleFile.name, 0);
+          await loadRosterExcelFile(singleFile, singleFile.name);
         }
       }
     } catch (err: any) {
       setExcelError(
         err?.message ||
-          "Không thể đọc file Excel. Vui lòng đảm bảo file có định dạng .xlsx chuẩn."
+          "Không thể đọc file Excel. Vui lòng kiểm tra lại file (.xlsx / .xls)."
       );
     } finally {
       setIsExcelLoading(false);

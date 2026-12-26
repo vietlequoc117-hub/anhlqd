@@ -1,4 +1,6 @@
 import ExcelJS from "exceljs";
+import JSZip from "jszip";
+import * as XLSX from "xlsx";
 import {
   ExcelSheetData,
   ExcelHeaderCol,
@@ -31,6 +33,15 @@ export function colLetterToNumber(letter: string): number {
   return col;
 }
 
+function stripVietnameseDiacritics(input: string): string {
+  return input
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "D")
+    .toLowerCase();
+}
+
 export function extractCellValue(cellValue: ExcelJS.CellValue): string | number | null {
   if (cellValue === null || cellValue === undefined) return null;
   if (typeof cellValue === "number" || typeof cellValue === "string") {
@@ -49,16 +60,27 @@ export function extractCellValue(cellValue: ExcelJS.CellValue): string | number 
     if ("richText" in cellValue && Array.isArray(cellValue.richText)) {
       return cellValue.richText.map((rt) => rt.text).join("");
     }
-    if ("result" in cellValue && cellValue.result !== undefined) {
-      if (typeof cellValue.result === "number" || typeof cellValue.result === "string") {
-        return cellValue.result;
+    if ("result" in cellValue) {
+      if (cellValue.result === null || cellValue.result === undefined) {
+        return null;
       }
+      if (typeof cellValue.result === "object" && "error" in cellValue.result) {
+        return null;
+      }
+      return extractCellValue(cellValue.result as ExcelJS.CellValue);
+    }
+    if ("error" in cellValue) {
+      return null;
     }
     if ("text" in cellValue && typeof cellValue.text === "string") {
       return cellValue.text;
     }
+    if ("formula" in cellValue || "sharedFormula" in cellValue) {
+      return null;
+    }
   }
-  return String(cellValue);
+  const str = String(cellValue);
+  return str === "[object Object]" ? null : str;
 }
 
 function base64ToArrayBuffer(base64: string): ArrayBuffer {
@@ -85,84 +107,457 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
+/**
+ * Checks whether an ExcelJS workbook actually contains populated cells across its worksheets.
+ */
+function workbookHasPopulatedCells(wb: ExcelJS.Workbook): boolean {
+  if (!wb.worksheets || wb.worksheets.length === 0) return false;
+  for (const ws of wb.worksheets) {
+    let populated = 0;
+    ws.eachRow({ includeEmpty: false }, (row) => {
+      if (populated >= 3) return;
+      row.eachCell({ includeEmpty: false }, (cell) => {
+        const v = extractCellValue(cell.value);
+        if (v !== null && String(v).trim() !== "") {
+          populated++;
+        }
+      });
+    });
+    if (populated >= 2) return true;
+  }
+  return false;
+}
+
+/**
+ * Repairs non-standard `.xlsx` ZIP/XML archives (commonly exported by VNEDU, SMAS, ClosedXML,
+ * OpenXML SDK, DevExpress, Strict OpenXML, WPS) while preserving 100% of original styles,
+ * borders, fonts, and merged cells so ExcelJS can parse and write them losslessly.
+ */
+async function normalizeQuirkyXlsxZip(arrayBuffer: ArrayBuffer): Promise<ArrayBuffer | null> {
+  try {
+    const bytes = new Uint8Array(arrayBuffer);
+    // Must start with ZIP magic bytes "PK"
+    if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+      return null;
+    }
+
+    const srcZip = await JSZip.loadAsync(arrayBuffer);
+    const outZip = new JSZip();
+
+    // Track renamed worksheet paths (e.g. xl/worksheets/Sheet1.xml or xl/worksheets/BangDiem.xml -> xl/worksheets/sheet1.xml)
+    const sheetRenameMap = new Map<string, string>();
+    let nextSheetIdx = 1;
+
+    const allEntries = Object.values(srcZip.files).filter((f) => !f.dir);
+
+    for (const entry of allEntries) {
+      const cleanName = entry.name.replace(/^\/+/, "").replace(/\\/g, "/");
+      const lower = cleanName.toLowerCase();
+      if (
+        lower.startsWith("xl/worksheets/") &&
+        lower.endsWith(".xml") &&
+        !lower.includes("/_rels/")
+      ) {
+        const standardMatch = cleanName.match(/^xl\/worksheets\/sheet(\d+)\.xml$/);
+        if (standardMatch) {
+          sheetRenameMap.set(cleanName, cleanName);
+          nextSheetIdx = Math.max(nextSheetIdx, parseInt(standardMatch[1], 10) + 1);
+        } else {
+          const targetName = `xl/worksheets/sheet${nextSheetIdx++}.xml`;
+          sheetRenameMap.set(cleanName, targetName);
+        }
+      }
+    }
+
+    const normalizeXmlText = (xml: string): string => {
+      return (
+        xml
+          // Convert Strict OpenXML namespaces to Transitional OOXML supported by ExcelJS
+          .replace(
+            /http:\/\/purl\.oclc\.org\/ooxml\/spreadsheetml\/main/g,
+            "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          )
+          .replace(
+            /http:\/\/purl\.oclc\.org\/ooxml\/officeDocument\/relationships/g,
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+          )
+          // Strip common XML namespace prefixes (e.g. <x:worksheet>, <x:row>, <x:c>, <x:v>, <x:si>, <x:t>)
+          .replace(
+            /<(\/?)(?:x|ss|sml|main):([A-Za-z_][\w.-]*)/g,
+            "<$1$2"
+          )
+          .replace(
+            /\bxmlns:(?:x|ss|sml|main)=("http:\/\/schemas\.openxmlformats\.org\/spreadsheetml\/2006\/main")/g,
+            "xmlns=$1"
+          )
+      );
+    };
+
+    for (const entry of allEntries) {
+      let cleanName = entry.name.replace(/^\/+/, "").replace(/\\/g, "/");
+      const lower = cleanName.toLowerCase();
+
+      if (lower === "xl/workbook.xml") cleanName = "xl/workbook.xml";
+      else if (lower === "xl/_rels/workbook.xml.rels") cleanName = "xl/_rels/workbook.xml.rels";
+      else if (lower === "xl/sharedstrings.xml") cleanName = "xl/sharedStrings.xml";
+      else if (lower === "xl/styles.xml") cleanName = "xl/styles.xml";
+      else if (lower === "_rels/.rels") cleanName = "_rels/.rels";
+      else if (sheetRenameMap.has(cleanName)) {
+        cleanName = sheetRenameMap.get(cleanName)!;
+      } else if (lower.startsWith("xl/worksheets/_rels/") && lower.endsWith(".xml.rels")) {
+        const baseXml = cleanName
+          .replace(/\/_rels\//i, "/")
+          .replace(/\.rels$/i, "");
+        const matchedOrigin = Array.from(sheetRenameMap.keys()).find(
+          (k) => k.toLowerCase() === baseXml.toLowerCase()
+        );
+        if (matchedOrigin) {
+          const mapped = sheetRenameMap.get(matchedOrigin)!;
+          const sheetFile = mapped.split("/").pop()!;
+          cleanName = `xl/worksheets/_rels/${sheetFile}.rels`;
+        }
+      }
+
+      if (lower.endsWith(".xml") || lower.endsWith(".rels")) {
+        let text = await entry.async("string");
+        text = normalizeXmlText(text);
+
+        if (cleanName === "xl/_rels/workbook.xml.rels") {
+          // Rewrite Target paths so they match normalized xl/worksheets/sheetN.xml and xl/sharedStrings.xml
+          text = text.replace(/Target="([^"]+)"/g, (_m, rawTarget: string) => {
+            let t = rawTarget.replace(/\\/g, "/").replace(/^\/+/, "");
+            if (t.toLowerCase().startsWith("xl/")) {
+              t = t.slice(3);
+            }
+            const fullPath = `xl/${t}`;
+            const foundKey = Array.from(sheetRenameMap.keys()).find(
+              (k) => k.toLowerCase() === fullPath.toLowerCase()
+            );
+            if (foundKey) {
+              const mapped = sheetRenameMap.get(foundKey)!;
+              return `Target="${mapped.replace(/^xl\//, "")}"`;
+            }
+            if (t.toLowerCase() === "sharedstrings.xml") {
+              return `Target="sharedStrings.xml"`;
+            }
+            if (t.toLowerCase() === "styles.xml") {
+              return `Target="styles.xml"`;
+            }
+            return `Target="${t}"`;
+          });
+        }
+
+        outZip.file(cleanName, text);
+      } else {
+        const bin = await entry.async("uint8array");
+        outZip.file(cleanName, bin);
+      }
+    }
+
+    return await outZip.generateAsync({ type: "arraybuffer" });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Universal fallback using SheetJS (`xlsx`) for `.xls` (Excel 97-2003), HTML-as-Excel,
+ * SpreadsheetML 2003, or heavily non-standard `.xlsx` files that ExcelJS cannot read directly.
+ * Rebuilds a clean ExcelJS workbook preserving all values, merges, and column widths.
+ */
+async function convertViaSheetJsToExcelJs(
+  arrayBuffer: ArrayBuffer
+): Promise<{ workbook: ExcelJS.Workbook; normalizedFileBase64: string }> {
+  const sjsWb = XLSX.read(new Uint8Array(arrayBuffer), {
+    type: "array",
+    cellDates: true,
+    cellNF: true,
+  });
+
+  if (!sjsWb.SheetNames || sjsWb.SheetNames.length === 0) {
+    throw new Error("File Excel không có trang tính (worksheet) nào.");
+  }
+
+  const wb = new ExcelJS.Workbook();
+
+  for (const sheetName of sjsWb.SheetNames) {
+    const sjsWs = sjsWb.Sheets[sheetName];
+    if (!sjsWs) continue;
+
+    const ws = wb.addWorksheet(sheetName.slice(0, 31) || "Sheet1", {
+      views: [{ showGridLines: true }],
+    });
+
+    const ref = sjsWs["!ref"];
+    if (ref) {
+      const range = XLSX.utils.decode_range(ref);
+      for (let r = range.s.r; r <= range.e.r; r++) {
+        const excelRow = ws.getRow(r + 1);
+        for (let c = range.s.c; c <= range.e.c; c++) {
+          const addr = XLSX.utils.encode_cell({ r, c });
+          const cellObj = sjsWs[addr];
+          if (!cellObj || cellObj.v === undefined || cellObj.v === null) continue;
+
+          const targetCell = excelRow.getCell(c + 1);
+          if (cellObj.t === "n") {
+            targetCell.value = Number(cellObj.v);
+          } else if (cellObj.t === "d" && cellObj.v instanceof Date) {
+            const d = String(cellObj.v.getDate()).padStart(2, "0");
+            const m = String(cellObj.v.getMonth() + 1).padStart(2, "0");
+            const y = cellObj.v.getFullYear();
+            targetCell.value = `${d}/${m}/${y}`;
+          } else {
+            targetCell.value = String(cellObj.w ?? cellObj.v);
+          }
+          targetCell.font = { name: "Times New Roman", size: 11 };
+        }
+      }
+    }
+
+    if (Array.isArray(sjsWs["!cols"])) {
+      sjsWs["!cols"].forEach((colInfo, idx) => {
+        if (colInfo && typeof colInfo.wch === "number") {
+          ws.getColumn(idx + 1).width = Math.max(6, colInfo.wch + 2);
+        }
+      });
+    }
+
+    if (Array.isArray(sjsWs["!merges"])) {
+      for (const merge of sjsWs["!merges"]) {
+        try {
+          ws.mergeCells(
+            merge.s.r + 1,
+            merge.s.c + 1,
+            merge.e.r + 1,
+            merge.e.c + 1
+          );
+        } catch {
+          // Ignore overlapping merge definitions
+        }
+      }
+    }
+  }
+
+  const rebuiltBuf = await wb.xlsx.writeBuffer();
+  return {
+    workbook: wb,
+    normalizedFileBase64: arrayBufferToBase64(rebuiltBuf),
+  };
+}
+
+/**
+ * 3-Tier Resilient Excel Loader:
+ * 1. Direct ExcelJS load (100% lossless formatting)
+ * 2. In-memory ZIP/XML normalization + ExcelJS load (100% lossless formatting on VNEDU/SMAS/Strict OOXML)
+ * 3. SheetJS universal conversion fallback (.xls / HTML-Excel / XML 2003 / edge-case .xlsx)
+ */
+async function loadExcelWorkbookResilient(fileBase64: string): Promise<{
+  workbook: ExcelJS.Workbook;
+  normalizedFileBase64: string;
+}> {
+  const arrayBuffer = base64ToArrayBuffer(fileBase64);
+
+  // Tier 1: Direct ExcelJS load
+  try {
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(arrayBuffer);
+    if (workbookHasPopulatedCells(wb)) {
+      return { workbook: wb, normalizedFileBase64: fileBase64 };
+    }
+  } catch {
+    // Proceed to Tier 2
+  }
+
+  // Tier 2: Normalize quirky .xlsx ZIP/XML and reload with ExcelJS (preserves all formatting)
+  const normalizedBuf = await normalizeQuirkyXlsxZip(arrayBuffer);
+  if (normalizedBuf) {
+    try {
+      const wbNorm = new ExcelJS.Workbook();
+      await wbNorm.xlsx.load(normalizedBuf);
+      if (workbookHasPopulatedCells(wbNorm)) {
+        return {
+          workbook: wbNorm,
+          normalizedFileBase64: arrayBufferToBase64(normalizedBuf),
+        };
+      }
+    } catch {
+      // Proceed to Tier 3
+    }
+  }
+
+  // Tier 3: Universal SheetJS fallback (handles .xls, HTML-as-Excel, Strict OOXML, etc.)
+  return await convertViaSheetJsToExcelJs(arrayBuffer);
+}
+
+function getWorksheetActualBounds(worksheet: ExcelJS.Worksheet): {
+  maxRow: number;
+  maxCol: number;
+} {
+  let maxRow = worksheet.rowCount || 0;
+  let maxCol = worksheet.columnCount || 0;
+  worksheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+    if (rowNumber > maxRow) maxRow = rowNumber;
+    row.eachCell({ includeEmpty: false }, (_cell, colNumber) => {
+      if (colNumber > maxCol) maxCol = colNumber;
+    });
+  });
+  return { maxRow, maxCol: Math.max(maxCol, 6) };
+}
+
 function detectSheetColumns(worksheet: ExcelJS.Worksheet): {
   headerRow: number;
   sbdCol: string;
   phachCol: string;
   scoreCol: string;
+  hasExplicitSbdHeader: boolean;
+  hasExplicitPhachHeader: boolean;
+  hasExplicitScoreHeader: boolean;
 } {
+  const { maxRow, maxCol } = getWorksheetActualBounds(worksheet);
   let detectedHeaderRow = 6;
   let detectedSbdCol = "G";
   let detectedPhachCol = "";
   let detectedScoreCol = "I";
+  let hasExplicitSbdHeader = false;
+  let hasExplicitPhachHeader = false;
+  let hasExplicitScoreHeader = false;
   let bestScore = -1;
 
-  for (let r = 1; r <= Math.min(18, worksheet.rowCount); r++) {
+  const scanLimit = Math.min(30, maxRow);
+  for (let r = 1; r <= scanLimit; r++) {
     const row = worksheet.getRow(r);
     let foundSbd = "";
     let foundPhach = "";
     let foundScore = "";
     let foundStt = false;
+    let foundName = false;
 
     row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
-      const text = String(extractCellValue(cell.value) ?? "")
+      const rawText = String(extractCellValue(cell.value) ?? "")
+        .normalize("NFC")
         .replace(/[\r\n]+/g, " ")
         .replace(/\s+/g, " ")
-        .trim()
-        .toLowerCase();
+        .trim();
 
       // Skip long title/banner cells (e.g. "BẢNG ĐIỂM THI MÔN: VĂN 8")
-      if (!text || text.length > 35) return;
+      if (!rawText || rawText.length > 40) return;
 
-      if (text === "stt" || text === "st t") {
+      const text = rawText.toLowerCase();
+      const ascii = stripVietnameseDiacritics(rawText);
+
+      if (ascii === "stt" || ascii === "st t" || ascii === "tt") {
         foundStt = true;
       }
       if (
-        text === "sbd" ||
-        text === "số bd" ||
-        text === "so bd" ||
-        text.includes("số báo danh") ||
-        text.includes("so bao danh") ||
-        text === "mã sbd"
+        ascii.includes("ho va ten") ||
+        ascii === "ho ten" ||
+        ascii.includes("ten thi sinh") ||
+        ascii.includes("ten hoc sinh")
+      ) {
+        foundName = true;
+      }
+      if (
+        ascii === "sbd" ||
+        ascii === "s.b.d" ||
+        ascii === "so bd" ||
+        ascii === "so b.d" ||
+        ascii.includes("so bao danh") ||
+        ascii === "ma sbd" ||
+        ascii === "so danh" ||
+        ascii === "ma thi sinh" ||
+        ascii === "ma ts"
       ) {
         foundSbd = colNumberToLetter(colNumber);
       }
       if (
-        text.includes("mã phách") ||
-        text.includes("ma phach") ||
-        text === "phách" ||
-        text.includes("số phách")
+        ascii.includes("ma phach") ||
+        ascii === "phach" ||
+        ascii.includes("so phach")
       ) {
         foundPhach = colNumberToLetter(colNumber);
       }
       if (
-        text === "điểm" ||
-        text === "diem" ||
-        text === "điểm số" ||
-        text === "điểm thi" ||
-        text.includes("điểm bằng số") ||
-        text.includes("diem bang so")
+        ascii === "diem" ||
+        ascii === "diem so" ||
+        ascii === "diem thi" ||
+        ascii === "diem tong" ||
+        ascii === "tong diem" ||
+        ascii.includes("diem bang so") ||
+        text === "điểm"
       ) {
         foundScore = colNumberToLetter(colNumber);
       }
     });
 
     const rowRank =
-      (foundSbd ? 3 : 0) +
-      (foundPhach ? 3 : 0) +
-      (foundScore ? 2 : 0) +
+      (foundSbd ? 4 : 0) +
+      (foundPhach ? 4 : 0) +
+      (foundScore ? 3 : 0) +
+      (foundName ? 2 : 0) +
       (foundStt ? 1 : 0);
 
-    if (rowRank > bestScore && (foundSbd || foundPhach || foundScore)) {
+    if (rowRank > bestScore && (foundSbd || foundPhach || foundScore || (foundStt && foundName))) {
       bestScore = rowRank;
       detectedHeaderRow = r;
-      if (foundSbd) detectedSbdCol = foundSbd;
+      if (foundSbd) {
+        detectedSbdCol = foundSbd;
+        hasExplicitSbdHeader = true;
+      }
       detectedPhachCol = foundPhach;
-      if (foundScore) detectedScoreCol = foundScore;
-      // Exact strong match (e.g. STT + SBD + Điểm or STT + SBD + Mã Phách) -> stop scanning
+      hasExplicitPhachHeader = Boolean(foundPhach);
+      if (foundScore) {
+        detectedScoreCol = foundScore;
+        hasExplicitScoreHeader = true;
+      }
       if (foundSbd && (foundPhach || foundScore)) {
         break;
       }
+    }
+  }
+
+  // If the detected header cell is vertically merged down into the next row, advance headerRow to the bottom of the merge
+  if (hasExplicitSbdHeader && detectedHeaderRow < maxRow) {
+    const sbdColNum = colLetterToNumber(detectedSbdCol);
+    const curCell = worksheet.getRow(detectedHeaderRow).getCell(sbdColNum);
+    const nextCell = worksheet.getRow(detectedHeaderRow + 1).getCell(sbdColNum);
+    if (
+      curCell.isMerged &&
+      nextCell.isMerged &&
+      curCell.master &&
+      nextCell.master &&
+      curCell.master.address === nextCell.master.address
+    ) {
+      detectedHeaderRow = detectedHeaderRow + 1;
+    }
+  }
+
+  // Data-pattern fallback: if SBD header text wasn't matched, infer SBD column from cell values (e.g. 80001, K9.001)
+  if (!hasExplicitSbdHeader && maxRow > detectedHeaderRow) {
+    let bestCol = 0;
+    let bestHits = 0;
+    const sampleEnd = Math.min(maxRow, detectedHeaderRow + 25);
+
+    for (let c = 2; c <= maxCol; c++) {
+      let hits = 0;
+      for (let r = detectedHeaderRow + 1; r <= sampleEnd; r++) {
+        const val = extractCellValue(worksheet.getRow(r).getCell(c).value);
+        if (val === null) continue;
+        const norm = normalizeSbdClient(val);
+        // Match 4-8 digit pure SBDs (e.g. 80001) or alphanumeric SBDs (e.g. K9.001, A123) while excluding dates (dd/mm/yyyy)
+        if (
+          !String(val).includes("/") &&
+          (/^\d{4,8}$/.test(norm) || /^[A-Z]{1,3}\d\.?\d{2,5}$/.test(norm))
+        ) {
+          hits++;
+        }
+      }
+      if (hits > bestHits) {
+        bestHits = hits;
+        bestCol = c;
+      }
+    }
+    if (bestCol > 0 && bestHits >= 2) {
+      detectedSbdCol = colNumberToLetter(bestCol);
     }
   }
 
@@ -171,26 +566,58 @@ function detectSheetColumns(worksheet: ExcelJS.Worksheet): {
     sbdCol: detectedSbdCol,
     phachCol: detectedPhachCol,
     scoreCol: detectedScoreCol,
+    hasExplicitSbdHeader,
+    hasExplicitPhachHeader,
+    hasExplicitScoreHeader,
   };
 }
 
 function isRepeatedHeaderRow(sbdStr: string, phachStr: string): boolean {
-  const sLow = sbdStr.trim().toLowerCase();
-  const pLow = phachStr.trim().toLowerCase();
+  const sAscii = stripVietnameseDiacritics(sbdStr.trim());
+  const pAscii = stripVietnameseDiacritics(phachStr.trim());
   return (
-    sLow === "sbd" ||
-    sLow === "số bd" ||
-    sLow === "số báo danh" ||
-    pLow === "mã phách" ||
-    pLow === "ma phach" ||
-    pLow === "phách"
+    sAscii === "sbd" ||
+    sAscii === "s.b.d" ||
+    sAscii === "so bd" ||
+    sAscii === "so bao danh" ||
+    pAscii === "ma phach" ||
+    pAscii === "phach"
   );
 }
 
 /**
+ * Counts how many real student/data rows exist on a worksheet after its detected header row.
+ */
+function countWorksheetStudentRows(
+  worksheet: ExcelJS.Worksheet,
+  cols: ReturnType<typeof detectSheetColumns>
+): number {
+  const { maxRow } = getWorksheetActualBounds(worksheet);
+  if (maxRow <= cols.headerRow) return 0;
+
+  const sbdColNum = colLetterToNumber(cols.sbdCol);
+  const phachColNum = cols.phachCol ? colLetterToNumber(cols.phachCol) : 0;
+  let count = 0;
+
+  for (let r = cols.headerRow + 1; r <= maxRow; r++) {
+    const row = worksheet.getRow(r);
+    const sbdRaw = extractCellValue(row.getCell(sbdColNum).value);
+    const sbdStr = sbdRaw !== null ? String(sbdRaw).trim() : "";
+    const phachRaw =
+      phachColNum > 0 ? extractCellValue(row.getCell(phachColNum).value) : null;
+    const phachStr = phachRaw !== null ? String(phachRaw).trim() : "";
+    if (isRepeatedHeaderRow(sbdStr, phachStr)) continue;
+    if (sbdStr || phachStr) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
  * Automatically classifies whether a loaded Excel file is:
- * - "PHACH_MAP" (Hình 2: Bảng ghép SBD <-> MÃ PHÁCH, has a MÃ PHÁCH column)
- * - "ROSTER_SBD" (Hình 1: Bảng điểm thí sinh chính thức có Họ và tên, Ngày sinh, SBD, Điểm)
+ * - "PHACH_MAP" (Bảng ghép SBD <-> MÃ PHÁCH, has a MÃ PHÁCH column)
+ * - "ROSTER_SBD" (Bảng điểm thí sinh chính thức có Họ và tên, Ngày sinh, SBD, Điểm)
  */
 export function detectExcelFileRole(
   data: ExcelSheetData
@@ -199,15 +626,15 @@ export function detectExcelFileRole(
     return "PHACH_MAP";
   }
   const hasPhachHeader = data.headers.some((h) => {
-    const lbl = h.label.toLowerCase();
-    return lbl.includes("phách") || lbl.includes("ma phach");
+    const lbl = stripVietnameseDiacritics(h.label);
+    return lbl.includes("phach");
   });
   return hasPhachHeader ? "PHACH_MAP" : "ROSTER_SBD";
 }
 
 /**
  * 100% Client-Side Excel Inspector (Runs directly in browser on Vercel / GitHub Pages without backend API)
- * Supports both Hình 1 (Bảng điểm SBD) and Hình 2 (Bảng ghép SBD <-> MÃ PHÁCH).
+ * Supports both Bảng điểm SBD and Bảng ghép SBD <-> MÃ PHÁCH across `.xlsx`, quirky OOXML, and `.xls`.
  */
 export async function parseExcelClientSide(params: {
   fileBase64: string;
@@ -228,28 +655,56 @@ export async function parseExcelClientSide(params: {
     targetSheetIndex,
   } = params;
 
-  const arrayBuffer = base64ToArrayBuffer(fileBase64);
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(arrayBuffer);
+  const { workbook, normalizedFileBase64 } = await loadExcelWorkbookResilient(fileBase64);
 
-  const availableSheets = workbook.worksheets.map((ws, idx) => ({
-    index: idx,
-    name: ws.name,
-    rowCount: ws.rowCount,
-  }));
+  if (!workbook.worksheets || workbook.worksheets.length === 0) {
+    throw new Error("File Excel không có trang tính (worksheet) nào.");
+  }
 
-  const sheetIdx =
+  const availableSheets = workbook.worksheets.map((ws, idx) => {
+    const bounds = getWorksheetActualBounds(ws);
+    return {
+      index: idx,
+      name: ws.name,
+      rowCount: bounds.maxRow,
+    };
+  });
+
+  // If caller did not specify a sheet index, automatically choose the best visible worksheet with student rows!
+  let sheetIdx = 0;
+  if (
     typeof targetSheetIndex === "number" &&
     targetSheetIndex >= 0 &&
     targetSheetIndex < workbook.worksheets.length
-      ? targetSheetIndex
-      : 0;
+  ) {
+    sheetIdx = targetSheetIndex;
+  } else {
+    let bestRank = -1;
+    for (let idx = 0; idx < workbook.worksheets.length; idx++) {
+      const ws = workbook.worksheets[idx];
+      const cols = detectSheetColumns(ws);
+      const studentCount = countWorksheetStudentRows(ws, cols);
+      const isVisible = ws.state !== "hidden" && ws.state !== "veryHidden";
+      const rank =
+        (isVisible ? 100000 : 0) +
+        (cols.hasExplicitSbdHeader ? 10000 : 0) +
+        (cols.hasExplicitScoreHeader || cols.hasExplicitPhachHeader ? 2000 : 0) +
+        studentCount;
+      if (studentCount > 0 && rank > bestRank) {
+        bestRank = rank;
+        sheetIdx = idx;
+      } else if (bestRank < 0 && isVisible && availableSheets[idx].rowCount > 0) {
+        sheetIdx = idx;
+      }
+    }
+  }
 
   const worksheet = workbook.worksheets[sheetIdx] || workbook.worksheets[0];
   if (!worksheet) {
     throw new Error("File Excel không có trang tính (worksheet) nào.");
   }
 
+  const { maxRow, maxCol: boundsMaxCol } = getWorksheetActualBounds(worksheet);
   const autoDetected = detectSheetColumns(worksheet);
   const detectedHeaderRow = preferredHeaderRow || autoDetected.headerRow;
   const detectedSbdCol = preferredSbdCol || autoDetected.sbdCol;
@@ -272,19 +727,24 @@ export async function parseExcelClientSide(params: {
     }
   }
 
+  const sbdColNum = colLetterToNumber(detectedSbdCol);
+  const phachColNum = detectedPhachCol ? colLetterToNumber(detectedPhachCol) : 0;
+  const scoreColNum = colLetterToNumber(detectedScoreCol);
+
   const headerRowObj = worksheet.getRow(detectedHeaderRow);
-  const maxCol = Math.max(worksheet.columnCount, 6);
+  const maxCol = Math.max(boundsMaxCol, sbdColNum, phachColNum, scoreColNum, 6);
   const headers: ExcelHeaderCol[] = [];
 
   for (let c = 1; c <= maxCol; c++) {
     const colLetter = colNumberToLetter(c);
     const rawLabel = String(extractCellValue(headerRowObj.getCell(c).value) ?? "")
+      .normalize("NFC")
       .replace(/[\r\n]+/g, " ")
       .replace(/\s+/g, " ")
       .trim();
     const label = rawLabel === "ST T" ? "STT" : rawLabel;
     const colWidth = worksheet.getColumn(c).width || 12;
-    if (label || c <= worksheet.columnCount) {
+    if (label || c <= boundsMaxCol || c === sbdColNum || c === scoreColNum || c === phachColNum) {
       headers.push({
         colLetter,
         colNumber: c,
@@ -294,12 +754,9 @@ export async function parseExcelClientSide(params: {
     }
   }
 
-  const sbdColNum = colLetterToNumber(detectedSbdCol);
-  const phachColNum = detectedPhachCol ? colLetterToNumber(detectedPhachCol) : 0;
-  const scoreColNum = colLetterToNumber(detectedScoreCol);
   const studentRows: ExcelStudentRow[] = [];
 
-  for (let r = detectedHeaderRow + 1; r <= worksheet.rowCount; r++) {
+  for (let r = detectedHeaderRow + 1; r <= maxRow; r++) {
     const row = worksheet.getRow(r);
     const sbdRaw = extractCellValue(row.getCell(sbdColNum).value);
     const sbdStr = sbdRaw !== null ? String(sbdRaw).trim() : "";
@@ -322,16 +779,19 @@ export async function parseExcelClientSide(params: {
     if (isRepeatedHeaderRow(sbdStr, phachStr)) continue;
 
     // Skip footer/banner rows like "CHỮ KÝ CỦA CBCT" or repeated room titles where SBD & Mã Phách are empty
-    const rowJoinedLower = Object.values(cells)
-      .map((v) => String(v ?? "").toLowerCase())
-      .join(" ");
+    const rowJoinedAscii = stripVietnameseDiacritics(
+      Object.values(cells)
+        .map((v) => String(v ?? ""))
+        .join(" ")
+    );
     if (
       !sbdStr &&
       !phachStr &&
-      (rowJoinedLower.includes("chữ ký") ||
-        rowJoinedLower.includes("cbct") ||
-        rowJoinedLower.includes("phiếu chấm") ||
-        rowJoinedLower.includes("sở gd"))
+      (rowJoinedAscii.includes("chu ky") ||
+        rowJoinedAscii.includes("cbct") ||
+        rowJoinedAscii.includes("phieu cham") ||
+        rowJoinedAscii.includes("so gd") ||
+        rowJoinedAscii.includes("tong so"))
     ) {
       continue;
     }
@@ -373,6 +833,7 @@ export async function parseExcelClientSide(params: {
 
   for (let wsIdx = 0; wsIdx < workbook.worksheets.length; wsIdx++) {
     const ws = workbook.worksheets[wsIdx];
+    const wsBounds = getWorksheetActualBounds(ws);
     const cols =
       wsIdx === sheetIdx
         ? {
@@ -386,7 +847,7 @@ export async function parseExcelClientSide(params: {
     const sCol = colLetterToNumber(cols.sbdCol);
     const pCol = colLetterToNumber(cols.phachCol);
 
-    for (let r = cols.headerRow + 1; r <= ws.rowCount; r++) {
+    for (let r = cols.headerRow + 1; r <= wsBounds.maxRow; r++) {
       const row = ws.getRow(r);
       const rawSbd = extractCellValue(row.getCell(sCol).value);
       const rawPhach = extractCellValue(row.getCell(pCol).value);
@@ -415,11 +876,11 @@ export async function parseExcelClientSide(params: {
 
   return {
     fileName: fileName || "Bang_Diem_Thi.xlsx",
-    fileBase64,
+    fileBase64: normalizedFileBase64,
     availableSheets,
     currentSheetIndex: sheetIdx,
     sheetName: worksheet.name,
-    totalRows: worksheet.rowCount,
+    totalRows: maxRow,
     mergedCellsCount: mergesCount,
     detectedHeaderRow,
     detectedSbdCol,
@@ -459,9 +920,7 @@ export async function exportUpdatedExcelClientSide(params: {
     phachToSbdMap,
   } = params;
 
-  const arrayBuffer = base64ToArrayBuffer(fileBase64);
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(arrayBuffer);
+  const { workbook } = await loadExcelWorkbookResilient(fileBase64);
 
   const targetIdx =
     typeof sheetIndex === "number" &&
@@ -526,7 +985,8 @@ export async function exportUpdatedExcelClientSide(params: {
     score: number;
   }> = [];
 
-  for (let r = startRow; r <= worksheet.rowCount; r++) {
+  const { maxRow: exportMaxRow } = getWorksheetActualBounds(worksheet);
+  for (let r = startRow; r <= exportMaxRow; r++) {
     const row = worksheet.getRow(r);
     const rawSbd = extractCellValue(row.getCell(sbdColNum).value);
     const normSbd = normalizeSbdClient(rawSbd);
