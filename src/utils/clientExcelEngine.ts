@@ -5,6 +5,8 @@ import {
   ExcelStudentRow,
   normalizeSbdClient,
   canonicalSbdKey,
+  unpaddedNumericKey,
+  resolvePhachInMap,
   parseVietnameseScoreClient,
 } from "./sampleGradingSheet";
 
@@ -89,16 +91,18 @@ function detectSheetColumns(worksheet: ExcelJS.Worksheet): {
   phachCol: string;
   scoreCol: string;
 } {
-  let detectedHeaderRow = 5;
+  let detectedHeaderRow = 6;
   let detectedSbdCol = "G";
   let detectedPhachCol = "";
   let detectedScoreCol = "I";
+  let bestScore = -1;
 
   for (let r = 1; r <= Math.min(18, worksheet.rowCount); r++) {
     const row = worksheet.getRow(r);
     let foundSbd = "";
     let foundPhach = "";
     let foundScore = "";
+    let foundStt = false;
 
     row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
       const text = String(extractCellValue(cell.value) ?? "")
@@ -107,10 +111,18 @@ function detectSheetColumns(worksheet: ExcelJS.Worksheet): {
         .trim()
         .toLowerCase();
 
+      // Skip long title/banner cells (e.g. "BẢNG ĐIỂM THI MÔN: VĂN 8")
+      if (!text || text.length > 35) return;
+
+      if (text === "stt" || text === "st t") {
+        foundStt = true;
+      }
       if (
-        text.includes("số bd") ||
-        text.includes("sbd") ||
+        text === "sbd" ||
+        text === "số bd" ||
+        text === "so bd" ||
         text.includes("số báo danh") ||
+        text.includes("so bao danh") ||
         text === "mã sbd"
       ) {
         foundSbd = colNumberToLetter(colNumber);
@@ -125,20 +137,32 @@ function detectSheetColumns(worksheet: ExcelJS.Worksheet): {
       }
       if (
         text === "điểm" ||
+        text === "diem" ||
         text === "điểm số" ||
         text === "điểm thi" ||
-        text.includes("điểm bằng số")
+        text.includes("điểm bằng số") ||
+        text.includes("diem bang so")
       ) {
         foundScore = colNumberToLetter(colNumber);
       }
     });
 
-    if (foundSbd || foundPhach || foundScore) {
+    const rowRank =
+      (foundSbd ? 3 : 0) +
+      (foundPhach ? 3 : 0) +
+      (foundScore ? 2 : 0) +
+      (foundStt ? 1 : 0);
+
+    if (rowRank > bestScore && (foundSbd || foundPhach || foundScore)) {
+      bestScore = rowRank;
       detectedHeaderRow = r;
       if (foundSbd) detectedSbdCol = foundSbd;
-      if (foundPhach) detectedPhachCol = foundPhach;
+      detectedPhachCol = foundPhach;
       if (foundScore) detectedScoreCol = foundScore;
-      break;
+      // Exact strong match (e.g. STT + SBD + Điểm or STT + SBD + Mã Phách) -> stop scanning
+      if (foundSbd && (foundPhach || foundScore)) {
+        break;
+      }
     }
   }
 
@@ -148,6 +172,19 @@ function detectSheetColumns(worksheet: ExcelJS.Worksheet): {
     phachCol: detectedPhachCol,
     scoreCol: detectedScoreCol,
   };
+}
+
+function isRepeatedHeaderRow(sbdStr: string, phachStr: string): boolean {
+  const sLow = sbdStr.trim().toLowerCase();
+  const pLow = phachStr.trim().toLowerCase();
+  return (
+    sLow === "sbd" ||
+    sLow === "số bd" ||
+    sLow === "số báo danh" ||
+    pLow === "mã phách" ||
+    pLow === "ma phach" ||
+    pLow === "phách"
+  );
 }
 
 /**
@@ -282,15 +319,19 @@ export async function parseExcelClientSide(params: {
     }
 
     if (nonEmptyCount === 0) continue;
+    if (isRepeatedHeaderRow(sbdStr, phachStr)) continue;
 
-    // Skip footer signature rows like "CHỮ KÝ CỦA CBCT" where SBD is empty or non-code
+    // Skip footer/banner rows like "CHỮ KÝ CỦA CBCT" or repeated room titles where SBD & Mã Phách are empty
     const rowJoinedLower = Object.values(cells)
       .map((v) => String(v ?? "").toLowerCase())
       .join(" ");
     if (
       !sbdStr &&
       !phachStr &&
-      (rowJoinedLower.includes("chữ ký") || rowJoinedLower.includes("cbct"))
+      (rowJoinedLower.includes("chữ ký") ||
+        rowJoinedLower.includes("cbct") ||
+        rowJoinedLower.includes("phiếu chấm") ||
+        rowJoinedLower.includes("sở gd"))
     ) {
       continue;
     }
@@ -352,6 +393,7 @@ export async function parseExcelClientSide(params: {
       const sbdStr = rawSbd !== null ? String(rawSbd).trim() : "";
       const phachStr = rawPhach !== null ? String(rawPhach).trim() : "";
       if (!sbdStr && !phachStr) continue;
+      if (isRepeatedHeaderRow(sbdStr, phachStr)) continue;
       const normSbd = normalizeSbdClient(sbdStr);
       if (!normSbd) continue;
 
@@ -432,46 +474,48 @@ export async function exportUpdatedExcelClientSide(params: {
     throw new Error("File Excel không hợp lệ.");
   }
 
-  // Build score lookup map indexed by SBD, canonical SBD, Mã Phách, and canonical Mã Phách
+  // Build score lookup map indexed by SBD, canonical SBD, unpadded numeric SBD, and Mã Phách
   const ocrMap: Record<string, number> = {};
+  const indexScoreKey = (code: string | undefined, val: number) => {
+    if (!code) return;
+    const norm = normalizeSbdClient(code);
+    const canon = canonicalSbdKey(code);
+    const unpad = unpaddedNumericKey(code);
+    if (norm) ocrMap[norm] = val;
+    if (canon) ocrMap[canon] = val;
+    if (unpad) ocrMap[unpad] = val;
+  };
+
   for (const rec of ocrRecords || []) {
     const val = parseVietnameseScoreClient(rec.score);
     if (val === null) continue;
 
-    const rawCode = rec.sbd;
-    const normCode = normalizeSbdClient(rawCode);
-    const canonCode = canonicalSbdKey(rawCode);
-
-    if (normCode) ocrMap[normCode] = val;
-    if (canonCode) ocrMap[canonCode] = val;
+    indexScoreKey(rec.sbd, val);
 
     if (rec.maPhach) {
-      const normP = normalizeSbdClient(rec.maPhach);
-      const canonP = canonicalSbdKey(rec.maPhach);
-      if (normP) ocrMap[normP] = val;
-      if (canonP) ocrMap[canonP] = val;
+      indexScoreKey(rec.maPhach, val);
       if (phachToSbdMap) {
-        const mappedSbd = phachToSbdMap[normP] || phachToSbdMap[canonP];
-        if (mappedSbd) {
-          ocrMap[normalizeSbdClient(mappedSbd)] = val;
-          ocrMap[canonicalSbdKey(mappedSbd)] = val;
+        const resolved = resolvePhachInMap(rec.maPhach, phachToSbdMap);
+        if (resolved) {
+          indexScoreKey(resolved.matchedPhach, val);
+          indexScoreKey(resolved.mappedSbd, val);
         }
       }
     }
 
     // Also check if `rec.sbd` itself is actually a Mã Phách code in `phachToSbdMap`
     if (phachToSbdMap) {
-      const mappedSbd = phachToSbdMap[normCode] || phachToSbdMap[canonCode];
-      if (mappedSbd) {
-        ocrMap[normalizeSbdClient(mappedSbd)] = val;
-        ocrMap[canonicalSbdKey(mappedSbd)] = val;
+      const resolved = resolvePhachInMap(rec.sbd, phachToSbdMap);
+      if (resolved) {
+        indexScoreKey(resolved.matchedPhach, val);
+        indexScoreKey(resolved.mappedSbd, val);
       }
     }
   }
 
   const sbdColNum = colLetterToNumber(sbdCol || "G");
   const scoreColNum = colLetterToNumber(scoreCol || "I");
-  const startRow = (headerRow || 5) + 1;
+  const startRow = (headerRow || 6) + 1;
 
   let matchedCount = 0;
   let untouchedCount = 0;
@@ -487,21 +531,26 @@ export async function exportUpdatedExcelClientSide(params: {
     const rawSbd = extractCellValue(row.getCell(sbdColNum).value);
     const normSbd = normalizeSbdClient(rawSbd);
     const canonSbd = canonicalSbdKey(rawSbd);
+    const unpadSbd = unpaddedNumericKey(rawSbd);
     if (!normSbd && !canonSbd) continue;
 
     const linkedPhach =
-      sbdToPhachMap?.[normSbd] || sbdToPhachMap?.[canonSbd] || "";
+      sbdToPhachMap?.[normSbd] ||
+      sbdToPhachMap?.[canonSbd] ||
+      sbdToPhachMap?.[unpadSbd] ||
+      "";
     const normPhach = normalizeSbdClient(linkedPhach);
     const canonPhach = canonicalSbdKey(linkedPhach);
 
-    // If sbdToPhachMap is active and this student exists in the roster with an explicitly blank Mã Phách (like K9.002 in Hình 2),
-    // only match if they have a valid SBD direct score or a non-empty Mã Phách score
     const matchedVal =
       (normSbd && Object.prototype.hasOwnProperty.call(ocrMap, normSbd)
         ? ocrMap[normSbd]
         : undefined) ??
       (canonSbd && Object.prototype.hasOwnProperty.call(ocrMap, canonSbd)
         ? ocrMap[canonSbd]
+        : undefined) ??
+      (unpadSbd && Object.prototype.hasOwnProperty.call(ocrMap, unpadSbd)
+        ? ocrMap[unpadSbd]
         : undefined) ??
       (normPhach && Object.prototype.hasOwnProperty.call(ocrMap, normPhach)
         ? ocrMap[normPhach]

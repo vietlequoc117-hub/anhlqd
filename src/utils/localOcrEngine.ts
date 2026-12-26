@@ -3,6 +3,8 @@ import {
   OcrRecord,
   normalizeSbdClient,
   canonicalSbdKey,
+  unpaddedNumericKey,
+  resolvePhachInMap,
   parseVietnameseScoreClient,
 } from "./sampleGradingSheet";
 
@@ -135,11 +137,64 @@ async function prepareTableColumnCrops(dataUrl: string): Promise<{
           0.114 * rgba[i * 4 + 2];
       }
 
-      // 1. SBD / Mã Phách Column Crop (x: 9.8%..25%, y: 17.5%..85%) with horizontal grid-line removal + 2x upscale
-      const sX = Math.round(W * 0.098);
+      // Detect whether handwritten pink/red scores sit in 5-col band (x: 24%..42%) or 6-col band (x: 37%..58%)
       const sY = Math.round(H * 0.175);
-      const sW = Math.max(40, Math.round(W * 0.15));
       const sH = Math.max(100, Math.round(H * 0.65));
+
+      const computeRedInkMask = (cX: number, cW: number) => {
+        const mask = new Uint8Array(cW * sH);
+        let inkCount = 0;
+        for (let y = 0; y < sH; y++) {
+          const gy = Math.min(H - 1, sY + y);
+          let pR = 0,
+            pG = 0,
+            pB = 0,
+            cnt = 0;
+          for (let x = Math.max(0, cW - 25); x < cW - 2; x++) {
+            const idx = (gy * W + Math.min(W - 1, cX + x)) * 4;
+            pR += rgba[idx];
+            pG += rgba[idx + 1];
+            pB += rgba[idx + 2];
+            cnt++;
+          }
+          if (cnt > 0) {
+            pR /= cnt;
+            pG /= cnt;
+            pB /= cnt;
+          }
+          const baseRG = pR - pG;
+          const baseRB = pR - pB;
+
+          for (let x = 0; x < cW; x++) {
+            const idx = (gy * W + Math.min(W - 1, cX + x)) * 4;
+            const r = rgba[idx],
+              g = rgba[idx + 1],
+              b = rgba[idx + 2];
+            const darkG = pG - g;
+            const redRG = r - g - baseRG;
+            const redRB = r - b - baseRB;
+            // Relaxed threshold so faint pink/light-red ink (e.g. 9,25) is cleanly captured
+            if (darkG > 5 && (redRG > 3 || redRB > 4)) {
+              mask[y * cW + x] = 1;
+              inkCount++;
+            }
+          }
+        }
+        return { mask, inkCount };
+      };
+
+      const band5X = Math.round(W * 0.24);
+      const band5W = Math.max(40, Math.round(W * 0.18));
+      const band6X = Math.round(W * 0.37);
+      const band6W = Math.max(40, Math.round(W * 0.21));
+
+      const res5 = computeRedInkMask(band5X, band5W);
+      const res6 = computeRedInkMask(band6X, band6W);
+      const isSixColLayout = res6.inkCount > res5.inkCount * 1.15;
+
+      // 1. SBD / Mã Phách Column Crop (widen to cover both SBD & MÃ PHÁCH on 6-col sheets)
+      const sX = Math.round(W * (isSixColLayout ? 0.085 : 0.098));
+      const sW = Math.max(40, Math.round(W * (isSixColLayout ? 0.285 : 0.15)));
 
       const sbdBin = new Uint8Array(sW * sH);
       for (let y = 0; y < sH; y++) {
@@ -208,47 +263,10 @@ async function prepareTableColumnCrops(dataUrl: string): Promise<{
         sbdCropUrl = sbdCanvas.toDataURL("image/png");
       }
 
-      // 2. Score Column Crop (x: 24%..44%, y: 17.5%..85%) isolating Red/Blue ink
-      const cX = Math.round(W * 0.24);
-      const cY = Math.round(H * 0.175);
-      const cW = Math.max(40, Math.round(W * 0.18));
+      // 2. Score Column Crop isolating Red/Pink handwritten ink
+      const cW = isSixColLayout ? band6W : band5W;
       const cH = sH;
-      const scoreMask = new Uint8Array(cW * cH);
-
-      for (let y = 0; y < cH; y++) {
-        const gy = Math.min(H - 1, cY + y);
-        let pR = 0,
-          pG = 0,
-          pB = 0,
-          cnt = 0;
-        for (let x = Math.max(0, cW - 25); x < cW - 2; x++) {
-          const idx = (gy * W + Math.min(W - 1, cX + x)) * 4;
-          pR += rgba[idx];
-          pG += rgba[idx + 1];
-          pB += rgba[idx + 2];
-          cnt++;
-        }
-        if (cnt > 0) {
-          pR /= cnt;
-          pG /= cnt;
-          pB /= cnt;
-        }
-        const baseRG = pR - pG;
-        const baseRB = pR - pB;
-
-        for (let x = 0; x < cW; x++) {
-          const idx = (gy * W + Math.min(W - 1, cX + x)) * 4;
-          const r = rgba[idx],
-            g = rgba[idx + 1],
-            b = rgba[idx + 2];
-          const darkG = pG - g;
-          const redRG = r - g - baseRG;
-          const redRB = r - b - baseRB;
-          if (darkG > 7 && (redRG > 4 || redRB > 6)) {
-            scoreMask[y * cW + x] = 1;
-          }
-        }
-      }
+      const scoreMask = isSixColLayout ? res6.mask : res5.mask;
 
       const scoreCanvas = document.createElement("canvas");
       scoreCanvas.width = cW * scale;
@@ -292,29 +310,67 @@ async function prepareTableColumnCrops(dataUrl: string): Promise<{
 }
 
 /**
- * Matches a noisy OCR SBD or Mã Phách token (e.g. "A40", "K6.025", "K9.001") to the canonical knownCodes list.
+ * Matches a noisy OCR SBD or Mã Phách line (e.g. "80001 L32", "L32", "80001", "A40", "K9.001")
+ * to the canonical knownCodes list.
  */
 function matchCodeTokenToKnownIndex(
-  rawToken: string,
+  rawLine: string,
   knownCodes: string[]
 ): number {
-  const cleaned = normalizeSbdClient(rawToken).replace(/[^A-Z0-9]/g, "");
-  if (!cleaned) return -1;
+  const parts = rawLine
+    .split(/[\s|;]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const candidates = Array.from(new Set([...parts, rawLine]));
 
-  // 1. Exact canonical match (e.g. "A40" or "K6025")
-  for (let i = 0; i < knownCodes.length; i++) {
-    if (canonicalSbdKey(knownCodes[i]) === cleaned) {
-      return i;
+  for (const tok of candidates) {
+    const cleaned = canonicalSbdKey(tok);
+    const unpadded = unpaddedNumericKey(tok);
+    if (!cleaned) continue;
+
+    // 1. Exact canonical or unpadded numeric match (e.g. "80001", "L32", "A40", "K6025")
+    for (let i = 0; i < knownCodes.length; i++) {
+      const kCanon = canonicalSbdKey(knownCodes[i]);
+      const kUnpad = unpaddedNumericKey(knownCodes[i]);
+      if (kCanon === cleaned || (unpadded && kUnpad === unpadded)) {
+        return i;
+      }
+    }
+
+    // 2. Leading L/I/1 confusion recovery for Mã Phách (e.g. "I32" or "132" -> "L32")
+    if (/^[1IL](\d{1,5})$/.test(cleaned)) {
+      const digits = cleaned.slice(1);
+      for (const prefix of ["L", "I"]) {
+        const alt = `${prefix}${digits}`;
+        for (let i = 0; i < knownCodes.length; i++) {
+          if (canonicalSbdKey(knownCodes[i]) === alt) {
+            return i;
+          }
+        }
+      }
     }
   }
 
-  // 2. Match by trailing 3-digit number (e.g., ".025", "6025", "K048" -> "048")
-  const trailing3 = cleaned.match(/(\d{3})$/);
-  if (trailing3) {
-    const suffix = trailing3[1];
-    for (let i = 0; i < knownCodes.length; i++) {
-      if (canonicalSbdKey(knownCodes[i]).endsWith(suffix)) {
-        return i;
+  // 3. Fallback: match by trailing 3-4 digit number for longer SBDs (e.g. "80001", "K6.025")
+  for (const tok of candidates) {
+    const cleaned = canonicalSbdKey(tok);
+    const trailing4 = cleaned.match(/(\d{4})$/);
+    if (trailing4) {
+      const suffix = trailing4[1];
+      for (let i = 0; i < knownCodes.length; i++) {
+        if (canonicalSbdKey(knownCodes[i]).endsWith(suffix)) {
+          return i;
+        }
+      }
+    }
+    const trailing3 = cleaned.match(/(\d{3})$/);
+    if (trailing3 && cleaned.length >= 4) {
+      const suffix = trailing3[1];
+      for (let i = 0; i < knownCodes.length; i++) {
+        const kc = canonicalSbdKey(knownCodes[i]);
+        if (kc.length >= 4 && kc.endsWith(suffix)) {
+          return i;
+        }
       }
     }
   }
@@ -412,14 +468,23 @@ export async function runLocalBrowserOcr(params: {
     if (alignedCodes.length === 0) {
       for (const line of rawCodeLines) {
         if (activeKnownCodes.length > 0) {
-          const idx = matchCodeTokenToKnownIndex(line, activeKnownCodes);
+          let idx = matchCodeTokenToKnownIndex(line, activeKnownCodes);
           if (idx >= 0) {
             alignedCodes.push(normalizeSbdClient(activeKnownCodes[idx]));
+          } else if (knownSbds.length > 0 && activeKnownCodes !== knownSbds) {
+            idx = matchCodeTokenToKnownIndex(line, knownSbds);
+            if (idx >= 0) {
+              alignedCodes.push(normalizeSbdClient(knownSbds[idx]));
+            }
           }
         } else {
-          const norm = normalizeSbdClient(line);
-          if (/^[A-Z]{1,3}\d\.?\d{1,4}$/.test(norm)) {
-            alignedCodes.push(norm);
+          const tokens = line.split(/[\s|;]+/).filter(Boolean);
+          for (const tok of tokens) {
+            const norm = normalizeSbdClient(tok);
+            if (/^\d{4,8}$/.test(norm) || /^[A-Z]{1,3}\d\.?\d{1,4}$/.test(norm)) {
+              alignedCodes.push(norm);
+              break;
+            }
           }
         }
       }
@@ -437,23 +502,24 @@ export async function runLocalBrowserOcr(params: {
       const code = alignedCodes[r];
       const scoreVal = parsedScores[r] ?? null;
       if (scoreVal !== null) {
-        const mappedSbd =
-          phachToSbdMap?.[code] ||
-          phachToSbdMap?.[canonicalSbdKey(code)] ||
-          code;
-        const isPhach = mappedSbd !== code || Boolean(phachToSbdMap?.[code]);
+        const resolvedPhach = phachToSbdMap
+          ? resolvePhachInMap(code, phachToSbdMap)
+          : null;
+        const mappedSbd = resolvedPhach ? resolvedPhach.mappedSbd : code;
+        const matchedPhach = resolvedPhach ? resolvedPhach.matchedPhach : undefined;
+        const isPhach = Boolean(resolvedPhach);
         const rawText = String(scoreVal).replace(".", ",");
         results.push({
           id: `local-${img.name}-${r}-${Date.now()}`,
           sbd: mappedSbd,
           rawSbd: code,
-          maPhach: isPhach ? code : undefined,
+          maPhach: matchedPhach,
           score: scoreVal,
           rawScoreText: rawText,
           scoreInWords: "",
           confidence: "TRUNG_BINH",
           notes: isPhach
-            ? `Khớp Mã phách ${code} → SBD ${mappedSbd} (${rawText} → ${scoreVal})`
+            ? `Khớp Mã phách ${matchedPhach} → SBD ${mappedSbd} (${rawText} → ${scoreVal})`
             : `Trích xuất Local OCR (${rawText} → ${scoreVal})`,
           sourceImage: img.name,
         });
@@ -492,25 +558,33 @@ export function parseBulkPastedScores(
         parsedScore !== null &&
         /[A-Z0-9]{2,}/.test(possibleCode)
       ) {
-        const canonCode = canonicalSbdKey(possibleCode);
-        const mappedSbd =
-          phachToSbdMap?.[possibleCode] ||
-          phachToSbdMap?.[canonCode] ||
-          possibleCode;
-        const isPhach =
-          mappedSbd !== possibleCode || Boolean(phachToSbdMap?.[possibleCode]);
+        // Also support 3-column paste like "80001 L32 9,25"
+        const secondCode =
+          parts.length >= 3 ? normalizeSbdClient(parts[1]) : "";
+        const resolved1 = phachToSbdMap
+          ? resolvePhachInMap(possibleCode, phachToSbdMap)
+          : null;
+        const resolved2 =
+          !resolved1 && secondCode && phachToSbdMap
+            ? resolvePhachInMap(secondCode, phachToSbdMap)
+            : null;
+        const resolved = resolved1 || resolved2;
+
+        const mappedSbd = resolved ? resolved.mappedSbd : possibleCode;
+        const matchedPhach = resolved ? resolved.matchedPhach : undefined;
+        const isPhach = Boolean(resolved);
 
         records.push({
           id: `paste-${idx}-${Date.now()}`,
           sbd: mappedSbd,
           rawSbd: parts[0],
-          maPhach: isPhach ? possibleCode : undefined,
+          maPhach: matchedPhach,
           score: parsedScore,
           rawScoreText: rawScoreStr,
           scoreInWords: "",
           confidence: "CAO",
           notes: isPhach
-            ? `Dán nhanh Mã phách ${possibleCode} → SBD ${mappedSbd}: "${rawScoreStr}" → ${parsedScore}`
+            ? `Dán nhanh Mã phách ${matchedPhach} → SBD ${mappedSbd}: "${rawScoreStr}" → ${parsedScore}`
             : `Dán nhanh: "${rawScoreStr}" → ${parsedScore}`,
           sourceImage: "Dán hàng loạt",
         });

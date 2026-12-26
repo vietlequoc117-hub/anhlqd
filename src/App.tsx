@@ -21,6 +21,8 @@ import {
   ExcelSheetData,
   normalizeSbdClient,
   canonicalSbdKey,
+  unpaddedNumericKey,
+  resolvePhachInMap,
   parseVietnameseScoreClient,
   generateSampleGradingSheetImage,
 } from "./utils/sampleGradingSheet";
@@ -148,11 +150,11 @@ export default function App() {
   const excel2InputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
 
-  // Build bidirectional SBD <-> MÃ PHÁCH dictionaries from File Excel 2 (Hình 2)
+  // Build bidirectional SBD <-> MÃ PHÁCH dictionaries from File Excel 2
   const { sbdToPhachMap, phachToSbdMap, totalPhachMappedCount } = useMemo(() => {
     const s2p: Record<string, string> = {};
     const p2s: Record<string, string> = {};
-    let count = 0;
+    const mappedSbdSet = new Set<string>();
 
     if (!phachExcelData) {
       return { sbdToPhachMap: s2p, phachToSbdMap: p2s, totalPhachMappedCount: 0 };
@@ -166,14 +168,17 @@ export default function App() {
       for (const pair of phachExcelData.allSheetsPhachPairs) {
         const normSbd = normalizeSbdClient(pair.sbd);
         const canonSbd = canonicalSbdKey(pair.sbd);
+        const unpadSbd = unpaddedNumericKey(pair.sbd);
         const normPhach = normalizeSbdClient(pair.maPhach);
         const canonPhach = canonicalSbdKey(pair.maPhach);
 
         if (normSbd && normPhach) {
           s2p[normSbd] = normPhach;
           if (canonSbd) s2p[canonSbd] = normPhach;
+          if (unpadSbd) s2p[unpadSbd] = normPhach;
           p2s[normPhach] = normSbd;
           if (canonPhach) p2s[canonPhach] = normSbd;
+          mappedSbdSet.add(canonSbd || normSbd);
         }
       }
     }
@@ -184,28 +189,30 @@ export default function App() {
       const rawPhach = row.cells[phachCodeCol] ?? row.maPhach;
       const normSbd = normalizeSbdClient(rawSbd);
       const canonSbd = canonicalSbdKey(rawSbd);
+      const unpadSbd = unpaddedNumericKey(rawSbd);
       const normPhach = normalizeSbdClient(rawPhach);
       const canonPhach = canonicalSbdKey(rawPhach);
 
       if (normSbd) {
         s2p[normSbd] = normPhach || "";
         if (canonSbd) s2p[canonSbd] = normPhach || "";
+        if (unpadSbd) s2p[unpadSbd] = normPhach || "";
       }
       if (normSbd && normPhach) {
         p2s[normPhach] = normSbd;
         if (canonPhach) p2s[canonPhach] = normSbd;
-        count++;
+        mappedSbdSet.add(canonSbd || normSbd);
       }
     }
 
     return {
       sbdToPhachMap: s2p,
       phachToSbdMap: p2s,
-      totalPhachMappedCount: count,
+      totalPhachMappedCount: mappedSbdSet.size,
     };
   }, [phachExcelData, phachSbdCol, phachCodeCol]);
 
-  // Extract list of known SBDs from File Excel 1 (Hình 1)
+  // Extract list of known SBDs from File Excel 1
   const knownSbds = useMemo(() => {
     if (!excelData) return [];
     return excelData.studentRows
@@ -214,32 +221,43 @@ export default function App() {
   }, [excelData, sbdCol]);
 
   // Dynamically resolve each OCR record through phachToSbdMap & sbdToPhachMap
-  // so whether the grading sheet (Hình 3) has MÃ PHÁCH (A40, A41...) or SBD (K9.001...),
+  // so whether the grading sheet has MÃ PHÁCH (L32, A40...), SBD (80001, K9.001...), or both,
   // both `resolvedSbd` and `resolvedPhach` are always populated!
   const resolvedOcrRecords = useMemo(() => {
     return ocrRecords.map((rec) => {
       const normCode = normalizeSbdClient(rec.sbd);
       const canonCode = canonicalSbdKey(rec.sbd);
+      const unpadCode = unpaddedNumericKey(rec.sbd);
       const normExplicitPhach = normalizeSbdClient(rec.maPhach || "");
-      const canonExplicitPhach = canonicalSbdKey(rec.maPhach || "");
 
       let finalSbd = normCode;
       let finalPhach = normExplicitPhach;
 
-      // Case 1: The code in rec.sbd is actually a MÃ PHÁCH in phachToSbdMap (e.g., "A40" -> "K9.001")
-      if (phachToSbdMap[normCode] || phachToSbdMap[canonCode]) {
-        finalPhach = normCode;
-        finalSbd = phachToSbdMap[normCode] || phachToSbdMap[canonCode];
+      const resolvedFromExplicitPhach = normExplicitPhach
+        ? resolvePhachInMap(normExplicitPhach, phachToSbdMap)
+        : null;
+      const resolvedFromSbdField = normCode
+        ? resolvePhachInMap(normCode, phachToSbdMap)
+        : null;
+
+      if (resolvedFromExplicitPhach) {
+        // Explicit Mã Phách column matched in File Excel 2 (e.g. L32 -> 80001)
+        finalPhach = resolvedFromExplicitPhach.matchedPhach;
+        finalSbd = resolvedFromExplicitPhach.mappedSbd;
+      } else if (resolvedFromSbdField) {
+        // Code in rec.sbd is actually a MÃ PHÁCH in phachToSbdMap (e.g., "L32" -> "80001")
+        finalPhach = resolvedFromSbdField.matchedPhach;
+        finalSbd = resolvedFromSbdField.mappedSbd;
       } else if (
-        normExplicitPhach &&
-        (phachToSbdMap[normExplicitPhach] || phachToSbdMap[canonExplicitPhach])
+        sbdToPhachMap[normCode] ||
+        sbdToPhachMap[canonCode] ||
+        sbdToPhachMap[unpadCode]
       ) {
-        // Case 2: rec.maPhach is in phachToSbdMap
-        finalSbd =
-          phachToSbdMap[normExplicitPhach] || phachToSbdMap[canonExplicitPhach];
-      } else if (sbdToPhachMap[normCode] || sbdToPhachMap[canonCode]) {
-        // Case 3: rec.sbd is already an SBD (e.g. "K9.001"), look up its Mã Phách ("A40")
-        finalPhach = sbdToPhachMap[normCode] || sbdToPhachMap[canonCode];
+        // rec.sbd is already an SBD (e.g. "80001" or "K9.001"), look up its Mã Phách ("L32" or "A40")
+        finalPhach =
+          sbdToPhachMap[normCode] ||
+          sbdToPhachMap[canonCode] ||
+          sbdToPhachMap[unpadCode];
       }
 
       return {
@@ -250,14 +268,16 @@ export default function App() {
     });
   }, [ocrRecords, phachToSbdMap, sbdToPhachMap]);
 
-  // Lookup map for fast 3-way VLOOKUP matching (indexes by SBD, canonical SBD, Mã Phách, and canonical Mã Phách)
+  // Lookup map for fast 3-way VLOOKUP matching (indexes by SBD, canonical SBD, unpadded numeric SBD, and Mã Phách)
   const ocrLookupMap = useMemo(() => {
     const map = new Map<string, (typeof resolvedOcrRecords)[number]>();
     for (const rec of resolvedOcrRecords) {
       const normS = normalizeSbdClient(rec.resolvedSbd);
       const canonS = canonicalSbdKey(rec.resolvedSbd);
+      const unpadS = unpaddedNumericKey(rec.resolvedSbd);
       if (normS) map.set(normS, rec);
       if (canonS) map.set(canonS, rec);
+      if (unpadS) map.set(unpadS, rec);
 
       if (rec.resolvedPhach) {
         const normP = normalizeSbdClient(rec.resolvedPhach);
@@ -269,17 +289,19 @@ export default function App() {
     return map;
   }, [resolvedOcrRecords]);
 
-  // Match File Excel 1 (Hình 1) student rows with File Excel 2 (Hình 2 Mã Phách) & Hình 3 OCR Scores -> Hình 4!
+  // Match File Excel 1 student rows with File Excel 2 Mã Phách & OCR Scores
   const matchedStudentRows = useMemo(() => {
     if (!excelData) return [];
     return excelData.studentRows.map((row) => {
       const rawSbd = row.cells[sbdCol] ?? row.sbd;
       const normSbd = normalizeSbdClient(rawSbd);
       const canonSbd = canonicalSbdKey(rawSbd);
+      const unpadSbd = unpaddedNumericKey(rawSbd);
 
       const linkedPhach =
         (normSbd ? sbdToPhachMap[normSbd] : undefined) ??
         (canonSbd ? sbdToPhachMap[canonSbd] : undefined) ??
+        (unpadSbd ? sbdToPhachMap[unpadSbd] : undefined) ??
         "";
       const normPhach = normalizeSbdClient(linkedPhach);
       const canonPhach = canonicalSbdKey(linkedPhach);
@@ -287,6 +309,7 @@ export default function App() {
       const matchedOcr =
         (normSbd ? ocrLookupMap.get(normSbd) : undefined) ||
         (canonSbd ? ocrLookupMap.get(canonSbd) : undefined) ||
+        (unpadSbd ? ocrLookupMap.get(unpadSbd) : undefined) ||
         (normPhach ? ocrLookupMap.get(normPhach) : undefined) ||
         (canonPhach ? ocrLookupMap.get(canonPhach) : undefined);
 
@@ -596,24 +619,28 @@ export default function App() {
 
       for (const item of combined) {
         const rawCode = normalizeSbdClient(item.sbd);
-        const canonCode = canonicalSbdKey(item.sbd);
         const rawPhach = normalizeSbdClient(item.maPhach || "");
-        const canonPhach = canonicalSbdKey(item.maPhach || "");
 
         let mappedSbd = rawCode;
         let mappedPhach = rawPhach;
 
-        if (activePhachMap[rawCode] || activePhachMap[canonCode]) {
-          mappedPhach = rawCode;
-          mappedSbd = activePhachMap[rawCode] || activePhachMap[canonCode];
-        } else if (
-          rawPhach &&
-          (activePhachMap[rawPhach] || activePhachMap[canonPhach])
-        ) {
-          mappedSbd = activePhachMap[rawPhach] || activePhachMap[canonPhach];
+        const resolvedFromExplicit = rawPhach
+          ? resolvePhachInMap(rawPhach, activePhachMap)
+          : null;
+        const resolvedFromCode = rawCode
+          ? resolvePhachInMap(rawCode, activePhachMap)
+          : null;
+
+        if (resolvedFromExplicit) {
+          mappedPhach = resolvedFromExplicit.matchedPhach;
+          mappedSbd = resolvedFromExplicit.mappedSbd;
+        } else if (resolvedFromCode) {
+          mappedPhach = resolvedFromCode.matchedPhach;
+          mappedSbd = resolvedFromCode.mappedSbd;
         }
 
         const key =
+          unpaddedNumericKey(mappedSbd) ||
           canonicalSbdKey(mappedSbd) ||
           normalizeSbdClient(mappedSbd) ||
           canonicalSbdKey(mappedPhach);
@@ -1063,38 +1090,41 @@ export default function App() {
         if (rec.id !== id) return rec;
         if (field === "maPhach") {
           const normP = normalizeSbdClient(value);
-          const canonP = canonicalSbdKey(value);
-          const mappedSbd =
-            phachToSbdMap[normP] || phachToSbdMap[canonP] || rec.sbd;
+          const resolvedP = resolvePhachInMap(value, phachToSbdMap);
+          const mappedSbd = resolvedP ? resolvedP.mappedSbd : rec.sbd;
           return {
             ...rec,
             maPhach: value,
             sbd: mappedSbd,
             notes:
-              mappedSbd && mappedSbd !== normP
-                ? `Khớp Mã phách ${normP} → SBD ${mappedSbd}`
+              resolvedP && mappedSbd !== normP
+                ? `Khớp Mã phách ${resolvedP.matchedPhach} → SBD ${mappedSbd}`
                 : rec.notes,
           };
         }
         if (field === "sbd") {
           const normCode = normalizeSbdClient(value);
           const canonCode = canonicalSbdKey(value);
-          const mappedFromPhach =
-            phachToSbdMap[normCode] || phachToSbdMap[canonCode];
-          if (mappedFromPhach) {
+          const unpadCode = unpaddedNumericKey(value);
+          const resolvedFromPhach = resolvePhachInMap(value, phachToSbdMap);
+          if (resolvedFromPhach) {
             return {
               ...rec,
               rawSbd: value,
-              maPhach: normCode,
-              sbd: mappedFromPhach,
-              notes: `Khớp Mã phách ${normCode} → SBD ${mappedFromPhach}`,
+              maPhach: resolvedFromPhach.matchedPhach,
+              sbd: resolvedFromPhach.mappedSbd,
+              notes: `Khớp Mã phách ${resolvedFromPhach.matchedPhach} → SBD ${resolvedFromPhach.mappedSbd}`,
             };
           }
           return {
             ...rec,
             rawSbd: value,
             sbd: normCode,
-            maPhach: sbdToPhachMap[normCode] || sbdToPhachMap[canonCode] || rec.maPhach,
+            maPhach:
+              sbdToPhachMap[normCode] ||
+              sbdToPhachMap[canonCode] ||
+              sbdToPhachMap[unpadCode] ||
+              rec.maPhach,
           };
         }
         const parsedScore = parseVietnameseScoreClient(value);
@@ -1372,7 +1402,7 @@ export default function App() {
                     <span className="font-mono font-semibold text-slate-700">
                       SBD
                     </span>{" "}
-                    (VD: K9.001) và cột{" "}
+                    (VD: 80001, K9.001) và cột{" "}
                     <span className="font-mono font-semibold text-slate-700">
                       Điểm
                     </span>{" "}
@@ -1435,11 +1465,11 @@ export default function App() {
                     <span className="font-mono font-semibold text-slate-700">
                       SBD
                     </span>{" "}
-                    (VD: K9.001) và cột{" "}
+                    (VD: 80001, K9.001) và cột{" "}
                     <span className="font-mono font-semibold text-slate-700">
                       MÃ PHÁCH
                     </span>{" "}
-                    (VD: A40, A41, A42, A43).
+                    (VD: L32, L33, A40, A41).
                   </p>
                   {phachExcelData && (
                     <div className="pt-1 text-xs font-bold text-indigo-700 font-mono">
@@ -1820,7 +1850,7 @@ export default function App() {
                   rows={4}
                   value={bulkPasteText}
                   onChange={(e) => setBulkPasteText(e.target.value)}
-                  placeholder={"A40  8\nA41  8,50\nA42  8\nA43  8"}
+                  placeholder={"L32  9,25\nL33  9,25\nL34  7,00\nL35  8,75"}
                   className="w-full p-2.5 text-xs font-mono border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
                 />
                 <div className="flex justify-end">
@@ -2186,7 +2216,9 @@ export default function App() {
                                 knownSbds.some(
                                   (k) =>
                                     canonicalSbdKey(k) ===
-                                    canonicalSbdKey(rec.resolvedSbd)
+                                      canonicalSbdKey(rec.resolvedSbd) ||
+                                    unpaddedNumericKey(k) ===
+                                      unpaddedNumericKey(rec.resolvedSbd)
                                 );
 
                               return (

@@ -25,10 +25,26 @@ const ai = new GoogleGenAI({
 function normalizeSbd(raw: unknown): string {
   if (raw === null || raw === undefined) return "";
   let s = String(raw)
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, "")
     .trim()
     .replace(/\s+/g, "")
-    .replace(/[,_-]+/g, ".")
     .toUpperCase();
+
+  if (!s) return "";
+
+  if (/^\d+\.0+$/.test(s)) {
+    s = s.replace(/\.0+$/, "");
+  }
+
+  s = s.replace(/[,_-]+/g, ".");
+
+  // Pure digit-like SBD with OCR confusion (starts with digit, 4+ chars of [0-9OILS], e.g. "8000I" -> "80001")
+  if (/^\d[0-9OILS]{3,9}$/.test(s)) {
+    return s
+      .replace(/O/g, "0")
+      .replace(/[IL]/g, "1")
+      .replace(/S/g, "5");
+  }
 
   s = s.replace(/\.([0-9OILS]{2,6})$/, (_, suffix: string) => {
     const fixed = suffix
@@ -48,6 +64,44 @@ function normalizeSbd(raw: unknown): string {
     return `${prefix}${digits}`;
   });
   return s;
+}
+
+function unpaddedNumericKey(raw: unknown): string {
+  const canon = normalizeSbd(raw).replace(/[^A-Z0-9]/g, "");
+  if (/^0+\d+$/.test(canon)) {
+    return canon.replace(/^0+(?=\d)/, "");
+  }
+  return canon;
+}
+
+function resolvePhachInLookup(
+  rawPhach: string,
+  phachLookup: Map<string, string>
+): { matchedPhach: string; mappedSbd: string } | null {
+  const norm = normalizeSbd(rawPhach);
+  const canon = norm.replace(/[^A-Z0-9]/g, "");
+  if (!norm && !canon) return null;
+
+  if (norm && phachLookup.has(norm)) {
+    return { matchedPhach: norm, mappedSbd: phachLookup.get(norm)! };
+  }
+  if (canon && phachLookup.has(canon)) {
+    return { matchedPhach: canon, mappedSbd: phachLookup.get(canon)! };
+  }
+
+  if (/^[1I](\d{1,5})$/.test(canon)) {
+    const candidateL = `L${canon.slice(1)}`;
+    if (phachLookup.has(candidateL)) {
+      return { matchedPhach: candidateL, mappedSbd: phachLookup.get(candidateL)! };
+    }
+  }
+  if (/^[L1](\d{1,5})$/.test(canon)) {
+    const candidateI = `I${canon.slice(1)}`;
+    if (phachLookup.has(candidateI)) {
+      return { matchedPhach: candidateI, mappedSbd: phachLookup.get(candidateI)! };
+    }
+  }
+  return null;
 }
 
 function parseVietnameseScore(raw: unknown): number | null {
@@ -585,21 +639,34 @@ async function startServer() {
       if (Array.isArray(knownSbds)) {
         for (const k of knownSbds) {
           const norm = normalizeSbd(k);
+          const canon = norm.replace(/[^A-Z0-9]/g, "");
+          const unpad = unpaddedNumericKey(k);
           if (norm) {
             canonicalKnownMap.set(norm, norm);
-            canonicalKnownMap.set(norm.replace(/[^A-Z0-9]/g, ""), norm);
+            if (canon) canonicalKnownMap.set(canon, norm);
+            if (unpad && !canonicalKnownMap.has(unpad)) {
+              canonicalKnownMap.set(unpad, norm);
+            }
           }
         }
       }
 
       const phachLookup = new Map<string, string>();
+      const sbdToPhachLookup = new Map<string, string>();
       if (phachToSbdMap && typeof phachToSbdMap === "object") {
         for (const [pKey, sVal] of Object.entries(phachToSbdMap)) {
           const normP = normalizeSbd(pKey);
           const canonP = normP.replace(/[^A-Z0-9]/g, "");
           const normS = normalizeSbd(sVal);
-          if (normP && normS) phachLookup.set(normP, normS);
-          if (canonP && normS) phachLookup.set(canonP, normS);
+          const canonS = normS.replace(/[^A-Z0-9]/g, "");
+          const unpadS = unpaddedNumericKey(sVal);
+          if (normP && normS) {
+            phachLookup.set(normP, normS);
+            if (canonP) phachLookup.set(canonP, normS);
+            sbdToPhachLookup.set(normS, normP);
+            if (canonS) sbdToPhachLookup.set(canonS, normP);
+            if (unpadS) sbdToPhachLookup.set(unpadS, normP);
+          }
         }
       }
 
@@ -624,17 +691,18 @@ async function startServer() {
 NHIỆM VỤ BẮT BUỘC:
 1. ĐỌC ĐẦY ĐỦ TẤT CẢ CÁC DÒNG TRONG BẢNG TỪ DÒNG ĐẦU TIÊN ĐẾN DÒNG CUỐI CÙNG (bảng có thể có 5 dòng, 24 dòng, 25 dòng, 30 dòng hoặc 50 dòng). TUYỆT ĐỐI KHÔNG ĐƯỢC DỪNG LẠI Ở 5 DÒNG ĐẦU TIÊN! Phải trích xuất toàn bộ tất cả các dòng có điểm trên trang giấy.
 2. Với mỗi dòng có ghi điểm ở cột "ĐIỂM BẰNG SỐ", trả về:
-   - "sbd": Mã ở cột "SBD" hoặc cột "MÃ PHÁCH" trên phiếu chấm, giữ đúng ký hiệu (ví dụ: nếu là cột MÃ PHÁCH như "A40", "A41", "A42", "A43" thì trả về "A40", "A41", "A42", "A43"; nếu là cột SBD như "K6.025", "K9.001" thì trả về "K6.025", "K9.001").
-   - "maPhach": Nếu cột trên phiếu có tiêu đề là "MÃ PHÁCH", ghi mã phách vào đây (ví dụ: "A40", "A41", "A42", "A43").
-   - "rawScoreText": Chuỗi chữ số viết tay ở cột "ĐIỂM BẰNG SỐ" (ví dụ: "8", "8,50", "8,5", "6,8", "8,3", "7,0", "6,3", "9,0").
-   - "score": Giá trị số thực (Float từ 0.0 đến 10.0) sau khi đổi dấu phẩy sang dấu chấm (ví dụ: 8, 8.5, 6.8, 8.3, 7.0, 6.3, 9.0).
-3. QUY TẮC ĐỌC CHỮ SỐ VIẾT TAY MỰC ĐỎ / XANH CỦA GIÁO VIÊN VIỆT NAM:
-   - Điểm có thể viết nguyên ("8") hoặc 1–2 chữ số thập phân ("8,5", "8,50" -> 8.5; "7,25" -> 7.25).
-   - Dấu phẩy thập phân (",") viết tay nhanh thường kéo dài thành nét sổ dọc ở giữa hai chữ số khiến "8,3" nhìn giống "813" hoặc "8|3", "7,0" nhìn giống "710", "8,0" nhìn giống "810", "7,8" nhìn giống "718", "8,8" nhìn giống "818", "8,5" nhìn giống "815", "6,3" nhìn giống "613". BẮT BUỘC hiểu đúng nét giữa là dấu phẩy thập phân trên thang điểm 10 (tức là 8.3, 7.0, 8.0, 7.8, 8.8, 8.5, 6.3).
-   - Giáo viên đôi khi viết liền chữ số không rõ dấu phẩy như "65" (= 6.5), "83" (= 8.3), "850" (= 8.5). Trên thang điểm 10, luôn quy đổi về 6.5, 8.3, 8.5.
+   - "sbd": Nếu bảng có cột "SBD" (có thể là số thuần như "80001", "80002", "80003", "80004", "80005" hoặc chữ+số như "K6.025", "K9.001"), trả về chính xác mã SBD đó. Nếu bảng chỉ có cột "MÃ PHÁCH" (không có cột SBD), ghi mã phách vào cả "sbd" và "maPhach".
+   - "maPhach": Nếu bảng có cột "MÃ PHÁCH" (ví dụ: "L32", "L33", "L34", "L35", "L36", "A40", "A41"...), BẮT BUỘC trả về chính xác mã phách đó. Không nhầm chữ cái "L" (trong L32, L33...) thành số "1".
+   - "rawScoreText": Chuỗi chữ số viết tay ở cột "ĐIỂM BẰNG SỐ" (ví dụ: "9,25", "8,75", "7,00", "8,50", "8", "8,5", "6,8", "8,3").
+   - "score": Giá trị số thực (Float từ 0.0 đến 10.0) sau khi đổi dấu phẩy sang dấu chấm (ví dụ: 9.25, 8.75, 7, 8.5, 8, 6.8, 8.3).
+3. QUY TẮC ĐỌC CHỮ SỐ VIẾT TAY MỰC ĐỎ NHẠT / HỒNG NHẠT / ĐỎ ĐẬM / XANH CỦA GIÁO VIÊN VIỆT NAM:
+   - Chú ý đọc kỹ các nét mực đỏ nhạt / hồng nhạt trên bản scan (ví dụ "9,25", "8,75", "7,00").
+   - Điểm có thể viết nguyên ("8") hoặc 1–2 chữ số thập phân ("8,5", "8,50" -> 8.5; "9,25" -> 9.25; "8,75" -> 8.75; "7,00" -> 7).
+   - Dấu phẩy thập phân (",") viết tay nhanh thường kéo dài thành nét sổ dọc ở giữa hai chữ số khiến "9,25" nhìn giống "9125", "8,3" nhìn giống "813" hoặc "8|3", "7,0" nhìn giống "710". BẮT BUỘC hiểu đúng nét giữa là dấu phẩy thập phân trên thang điểm 10.
+   - Giáo viên đôi khi viết liền chữ số không rõ dấu phẩy như "925" (= 9.25), "875" (= 8.75), "65" (= 6.5), "83" (= 8.3), "850" (= 8.5). Trên thang điểm 10, luôn quy đổi chuẩn xác.
    - Số 7 viết tay thường có nét gạch ngang ở giữa thân (┼), chú ý phân biệt rõ số 7 với số 4, số 1 và chữ T.
-   - Nếu trong ô điểm có số bị gạch xóa (gạch đè lên chữ số bên trái) và viết điểm đúng ở bên phải (ví dụ dòng K6.033 gạch bỏ số cũ và viết "6,3" ở bên phải), BẮT BUỘC lấy điểm viết lại không bị gạch xóa ("6,3" -> 6.3).
-   - Nếu dòng nào cả ô MÃ PHÁCH/SBD và ô "ĐIỂM BẰNG SỐ" hoàn toàn để trống (ví dụ dòng STT 2 trống) thì bỏ qua dòng đó.`;
+   - Nếu trong ô điểm có số bị gạch xóa (gạch đè lên chữ số bên trái) và viết điểm đúng ở bên phải, BẮT BUỘC lấy điểm viết lại không bị gạch xóa.
+   - Nếu dòng nào ô "ĐIỂM BẰNG SỐ" hoàn toàn để trống chưa chấm điểm thì bỏ qua dòng đó.`;
 
         // Fast verified models with independent quota pools & per-call timeout
         const MODEL_POOL = [
@@ -722,26 +790,37 @@ NHIỆM VỤ BẮT BUỘC:
             if (!codeNorm) continue;
 
             const noDot = codeNorm.replace(/[^A-Z0-9]/g, "");
+            const unpad = unpaddedNumericKey(codeNorm);
             if (canonicalKnownMap.has(codeNorm)) {
               codeNorm = canonicalKnownMap.get(codeNorm)!;
             } else if (canonicalKnownMap.has(noDot)) {
               codeNorm = canonicalKnownMap.get(noDot)!;
+            } else if (canonicalKnownMap.has(unpad)) {
+              codeNorm = canonicalKnownMap.get(unpad)!;
             }
 
             let detectedPhach = normalizeSbd(item.maPhach || "");
             let finalSbd = codeNorm;
 
-            if (phachLookup.has(codeNorm) || phachLookup.has(noDot)) {
-              detectedPhach = codeNorm;
-              finalSbd = phachLookup.get(codeNorm) || phachLookup.get(noDot)!;
-            } else if (
-              detectedPhach &&
-              (phachLookup.has(detectedPhach) ||
-                phachLookup.has(detectedPhach.replace(/[^A-Z0-9]/g, "")))
-            ) {
-              finalSbd =
-                phachLookup.get(detectedPhach) ||
-                phachLookup.get(detectedPhach.replace(/[^A-Z0-9]/g, ""))!;
+            const resolvedFromExplicit = detectedPhach
+              ? resolvePhachInLookup(detectedPhach, phachLookup)
+              : null;
+            const resolvedFromCode = resolvePhachInLookup(codeNorm, phachLookup);
+
+            if (resolvedFromExplicit) {
+              detectedPhach = resolvedFromExplicit.matchedPhach;
+              finalSbd = resolvedFromExplicit.mappedSbd;
+            } else if (resolvedFromCode) {
+              detectedPhach = resolvedFromCode.matchedPhach;
+              finalSbd = resolvedFromCode.mappedSbd;
+            } else {
+              const linkedP =
+                sbdToPhachLookup.get(codeNorm) ||
+                sbdToPhachLookup.get(noDot) ||
+                sbdToPhachLookup.get(unpad);
+              if (linkedP) {
+                detectedPhach = linkedP;
+              }
             }
 
             const numericScore =
